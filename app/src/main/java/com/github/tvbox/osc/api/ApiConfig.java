@@ -1007,6 +1007,20 @@ public class ApiConfig {
     }
 
     private void parseLiveConfigContent(String apiUrl, String content) {
+        // NANOJS: 鐩存挱鍦板潃鐩存帴濉?nanoTV JS 鑴氭湰鏃讹紝鍚堟垚涓€鏉?lives 閰嶇疆浜ょ粰鐜版湁鍔犺浇閾捐矾
+        if (content != null && (content.contains("nanoTV-declaration") || content.contains("nanoService"))) {
+            JsonObject item = new JsonObject();
+            item.addProperty("name", "YSP");
+            item.addProperty("url", apiUrl);
+            item.addProperty("type", 0);
+            JsonArray lives = new JsonArray();
+            lives.add(item);
+            JsonObject wrapper = new JsonObject();
+            wrapper.add("lives", lives);
+            parseLiveJson(apiUrl, wrapper.toString());
+            LOG.i("echo-live-nano-config-----------load:" + apiUrl);
+            return;
+        }
         String jsonContent = trimJsonObject(content);
         if (!TextUtils.isEmpty(jsonContent)) {
             try {

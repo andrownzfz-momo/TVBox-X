@@ -1223,6 +1223,7 @@ public class VodController extends BaseController {
 
     public void resetSpeed() {
         skipEnd = true;
+        skipStart = true;
         mHandler.removeMessages(1004);
         mHandler.sendEmptyMessageDelayed(1004, 100);
     }
@@ -1309,6 +1310,7 @@ public class VodController extends BaseController {
     private VodControlListener listener;
 
     private boolean skipEnd = true;
+    private boolean skipStart = true;
 
     private void keepSeekBarActive() {
         if (myHandle != null && myRunnable != null) {
@@ -1398,6 +1400,22 @@ public class VodController extends BaseController {
             return;
         }
         super.setProgress(duration, position);
+        // 鍘诲尯闂寸墖澶达細st锛堢墖澶寸粨鏉熺偣锛岀锛? 0 鏃讹紝鎾斁寮€濮嬭嚜鍔ㄨ烦鍒?st锛屾瘡涓棰戝彧瑙﹀彂涓€娆?
+        if (skipStart && position != 0 && duration != 0) {
+            int st = 0;
+            try {
+                st = mPlayerConfig.getInt("st");
+            } catch (JSONException e) {
+                e.printStackTrace();
+            }
+            if (st > 0 && st * 1000L < duration) {
+                if (position < st * 1000L) {
+                    mControlWrapper.seekTo(st * 1000L);
+                    return;
+                }
+                skipStart = false;
+            }
+        }
         if (skipEnd && position != 0 && duration != 0) {
             int et = 0;
             try {

@@ -65,7 +65,10 @@ import com.github.tvbox.osc.util.OkGoHelper;
 import com.github.tvbox.osc.util.PlayerHelper;
 import com.github.tvbox.osc.util.HistoryHelper;
 import com.github.tvbox.osc.util.live.TxtSubscribe;
+import com.github.tvbox.osc.js.NanoScriptHost;
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
 import org.apache.commons.lang3.StringUtils;
 
 import com.google.gson.JsonObject;
@@ -178,6 +181,13 @@ public class LivePlayActivity extends BaseActivity {
     private int liveConfigRequestId = 0;
     private LivePlayerManager livePlayerManager = new LivePlayerManager();
     private ArrayList<Integer> channelGroupPasswordConfirmed = new ArrayList<>();
+
+    // NANOJS: nanoTV v3 JS 直播源宿主（ysp 等），列表/播放共用
+    private volatile NanoScriptHost nanoLiveHost;
+    private volatile String nanoLoadedUrl;
+    private final java.util.concurrent.ExecutorService nanoResolveExecutor = java.util.concurrent.Executors.newSingleThreadExecutor();
+    private final java.util.Map<String, JsonObject> nanoResolvedCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final String NANO_URL_PREFIX = "nano://";
 
 //EPG   by 龍
     private static LiveChannelItem  channel_Name = null;
@@ -1348,6 +1358,7 @@ public class LivePlayActivity extends BaseActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        stopNanoLiveHost();
         Hawk.put(HawkConfig.PLAYER_IS_LIVE, false);
         hideSwitchChannelSnapshot();
         if (mVideoView != null) {
@@ -1357,6 +1368,203 @@ public class LivePlayActivity extends BaseActivity {
         mHandler.removeCallbacks(mLoadEpgRun);
         mHandler.removeCallbacks(mUpdateResolutionInfoRun);
         mHandler.removeCallbacks(mHideResolutionInfoRun);
+    }
+
+    // ==================== NANOJS: nanoTV v3 JS 鐩存挱婧?====================
+
+    private String fetchLiveScriptText(String url) {
+        try {
+            okhttp3.Response response = OkGo.<String>get(url).execute();
+            if (response == null || response.body() == null) return null;
+            try {
+                return response.body().string();
+            } finally {
+                response.close();
+            }
+        } catch (Throwable th) {
+            LOG.e("nano script fetch failed: " + th.getMessage());
+            return null;
+        }
+    }
+
+    private static boolean isNanoTVScript(String script) {
+        if (script == null || script.isEmpty()) return false;
+        return script.contains("nanoTV-declaration") || script.contains("nanoService");
+    }
+
+    private String loadNanoLive(String url, String script) {
+        NanoScriptHost host = nanoLiveHost;
+        if (host == null || !url.equals(nanoLoadedUrl)) {
+            if (host != null) host.stop();
+            host = new NanoScriptHost("live-" + Integer.toHexString(url.hashCode()), this);
+            host.loadAndStart(script);
+            nanoLiveHost = host;
+            nanoLoadedUrl = url;
+        }
+        String channelsJson = host.channels(60_000);
+        if (channelsJson == null) return null;
+        return nanoChannelsToDiyp(channelsJson).toString();
+    }
+
+    /** nanoTV channels() 鈫?TVBox diyp JSON锛歔{group, channels:[{name,logo,tvg-id,urls:[nano://id]}]}] */
+    private static JsonArray nanoChannelsToDiyp(String channelsJson) {
+        JsonArray out = new JsonArray();
+        java.util.LinkedHashMap<String, JsonObject> groups = new java.util.LinkedHashMap<>();
+        JsonArray list;
+        try {
+            list = JsonParser.parseString(channelsJson).getAsJsonArray();
+        } catch (Throwable th) {
+            return out;
+        }
+        for (JsonElement el : list) {
+            if (!el.isJsonObject()) continue;
+            JsonObject ch = el.getAsJsonObject();
+            String id = ch.has("id") && !ch.get("id").isJsonNull() ? ch.get("id").getAsString() : "";
+            if (id.isEmpty()) continue;
+            String name = ch.has("name") && !ch.get("name").isJsonNull() ? ch.get("name").getAsString() : id;
+            String groupName = ch.has("group") && !ch.get("group").isJsonNull() ? ch.get("group").getAsString() : "";
+            if (groupName.isEmpty()) groupName = "鍏跺畠";
+            JsonObject group = groups.get(groupName);
+            if (group == null) {
+                group = new JsonObject();
+                group.addProperty("group", groupName);
+                group.add("channels", new JsonArray());
+                groups.put(groupName, group);
+                out.add(group);
+            }
+            JsonObject channel = new JsonObject();
+            channel.addProperty("name", name);
+            if (ch.has("logo") && !ch.get("logo").isJsonNull()) channel.addProperty("logo", ch.get("logo").getAsString());
+            String tvgId = ch.has("tvgID") && !ch.get("tvgID").isJsonNull() ? ch.get("tvgID").getAsString() : "";
+            if (!tvgId.isEmpty()) channel.addProperty("tvg-id", tvgId);
+            JsonArray urls = new JsonArray();
+            urls.add(NANO_URL_PREFIX + id);
+            channel.add("urls", urls);
+            group.getAsJsonArray("channels").add(channel);
+        }
+        return out;
+    }
+
+    private void resolveNanoAndPlay(final String channelId, final boolean reusePlayer) {
+        resolveNanoAndPlay(channelId, reusePlayer, false);
+    }
+
+    private void resolveNanoAndPlay(final String channelId, final boolean reusePlayer, final boolean force) {
+        if (!force) {
+            JsonObject cached = nanoResolvedCache.get(channelId);
+            if (cached != null) {
+                playNanoResolved(cached, reusePlayer);
+                return;
+            }
+        } else {
+            nanoResolvedCache.remove(channelId);
+        }
+        final NanoScriptHost host = nanoLiveHost;
+        if (host == null) {
+            Toast.makeText(this, "\u8bf7\u5148\u52a0\u8f7d JS \u76f4\u64ad\u6e90", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Toast.makeText(this, "\u6b63\u5728\u89e3\u6790\u9891\u9053\u2026", Toast.LENGTH_SHORT).show();
+        JsonObject request = new JsonObject();
+        request.addProperty("channelID", channelId);
+        final String requestJSON = request.toString();
+        try {
+            nanoResolveExecutor.execute(() -> {
+                String result = null;
+                try {
+                    result = host.resolve(requestJSON);
+                } catch (Throwable th) {
+                    LOG.e("nano resolve error: " + th.getMessage());
+                }
+                JsonObject resolved = null;
+                try {
+                    resolved = JsonParser.parseString(result).getAsJsonObject();
+                } catch (Throwable ignored) {
+                }
+                String error = null;
+                if (resolved != null) {
+                    if (resolved.has("url") && !resolved.get("url").isJsonNull()) {
+                        nanoResolvedCache.put(channelId, resolved);
+                    } else {
+                        if (resolved.has("__error")) error = resolved.get("__error").getAsString();
+                        resolved = null;
+                    }
+                }
+                final JsonObject finalResolved = resolved;
+                final String finalError = error != null ? error : (result == null ? "\u65e0\u54cd\u5e94" : result);
+                mHandler.post(() -> {
+                    // 瑙ｆ瀽鏈熼棿鍙兘宸插垏鍙帮紝閬垮厤鏃х粨鏋滄妸鎾斁鍣ㄦ媺鍥炰笂涓€涓閬?
+                    if (currentLiveChannelItem == null
+                            || !(NANO_URL_PREFIX + channelId).equals(currentLiveChannelItem.getUrl())) {
+                        return;
+                    }
+                    if (finalResolved != null) {
+                        playNanoResolved(finalResolved, reusePlayer);
+                    } else {
+                        Toast.makeText(LivePlayActivity.this, "瑙ｆ瀽澶辫触: " + finalError, Toast.LENGTH_LONG).show();
+                    }
+                });
+            });
+        } catch (Throwable th) {
+            LOG.e("nano resolve submit failed: " + th.getMessage());
+        }
+    }
+
+    /** url 鏄?nano:// 鏃惰浆涓哄紓姝ヨВ鏋愭挱鏀惧苟杩斿洖 true锛涘惁鍒欒繑鍥?false 鐢辫皟鐢ㄦ柟鎸夊師閫昏緫澶勭悊銆?*/
+    private boolean playUrlHandlingNano(String url, boolean reusePlayer, boolean force) {
+        if (url == null || !url.startsWith(NANO_URL_PREFIX)) return false;
+        resolveNanoAndPlay(url.substring(NANO_URL_PREFIX.length()), reusePlayer, force);
+        return true;
+    }
+
+    private void playNanoResolved(JsonObject resolved, boolean reusePlayer) {
+        if (mVideoView == null) return;
+        String url = resolved.get("url").getAsString();
+        HashMap<String, String> headers = new HashMap<>();
+        HashMap<String, String> base = liveChannelHeader();
+        if (base != null) headers.putAll(base);
+        if (resolved.has("headers") && resolved.get("headers").isJsonObject()) {
+            for (Map.Entry<String, JsonElement> entry : resolved.getAsJsonObject("headers").entrySet()) {
+                if (entry.getValue().isJsonPrimitive()) headers.put(entry.getKey(), entry.getValue().getAsString());
+            }
+        }
+        Map<String, String> playHeaders = headers.isEmpty() ? null : headers;
+        LOG.i("nano play " + url);
+        if (reusePlayer) {
+            mVideoView.setUrl(url, playHeaders);
+            mVideoView.replay(true);
+        } else {
+            mVideoView.release();
+            mVideoView.setUrl(url, playHeaders);
+            mVideoView.start();
+        }
+    }
+
+    /** 鎶?nanoTV 棰戦亾缁勮鎴?TVBox 棰戦亾缁勫苟鏄剧ず锛堝悗鍙扮嚎绋嬪畨鍏紝UI 鍒囧洖涓荤嚎绋嬶級銆?*/
+    private void applyNanoLives(JsonArray livesArray) {
+        ApiConfig.get().loadLives(livesArray);
+        List<LiveChannelGroup> list = ApiConfig.get().getChannelGroupList();
+        if (list.isEmpty()) {
+            mHandler.post(this::setEmptyLiveChannelList);
+            return;
+        }
+        final ArrayList<LiveChannelGroup> loadedGroups = new ArrayList<>(list);
+        mHandler.post(() -> applyLiveChannelGroups(loadedGroups));
+    }
+
+    private void stopNanoLiveHost() {
+        NanoScriptHost host = nanoLiveHost;
+        nanoLiveHost = null;
+        nanoLoadedUrl = null;
+        nanoResolvedCache.clear();
+        if (host != null) {
+            try {
+                host.stop();
+            } catch (Throwable th) {
+                LOG.e("nano host stop error: " + th.getMessage());
+            }
+        }
+        nanoResolveExecutor.shutdownNow();
     }
 
     private void showChannelList() {
@@ -1838,6 +2046,11 @@ public class LivePlayActivity extends BaseActivity {
                 hideSwitchChannelSnapshot();
             }
             String liveUrl = currentLiveChannelItem.getUrl();
+            if (liveUrl != null && liveUrl.startsWith(NANO_URL_PREFIX)) {
+                resolveNanoAndPlay(liveUrl.substring(NANO_URL_PREFIX.length()), reusePlayer);
+                loadEpgAfterChannelStarted();
+                return true;
+            }
             if (reusePlayer) {
                 mVideoView.setUrl(liveUrl, liveChannelHeader());
                 mVideoView.replay(true);
@@ -2039,8 +2252,10 @@ public class LivePlayActivity extends BaseActivity {
                 if (now.compareTo(selectedData.startdateTime) >= 0 && now.compareTo(selectedData.enddateTime) <= 0) {
                     mVideoView.release();
                     isSHIYI = false;
-                    mVideoView.setUrl(currentLiveChannelItem.getUrl(),liveChannelHeader());
-                    mVideoView.start();
+                    if (!playUrlHandlingNano(currentLiveChannelItem.getUrl(), false, false)) {
+                        mVideoView.setUrl(currentLiveChannelItem.getUrl(),liveChannelHeader());
+                        mVideoView.start();
+                    }
                     epgListAdapter.setShiyiSelection(-1, false,timeFormat.format(date));
                     epgListAdapter.notifyDataSetChanged();
                     showProgressBars(false);
@@ -2106,8 +2321,10 @@ public class LivePlayActivity extends BaseActivity {
                 if (now.compareTo(selectedData.startdateTime) >= 0 && now.compareTo(selectedData.enddateTime) <= 0) {
                     mVideoView.release();
                     isSHIYI = false;
-                    mVideoView.setUrl(currentLiveChannelItem.getUrl(),liveChannelHeader());
-                    mVideoView.start();
+                    if (!playUrlHandlingNano(currentLiveChannelItem.getUrl(), false, false)) {
+                        mVideoView.setUrl(currentLiveChannelItem.getUrl(),liveChannelHeader());
+                        mVideoView.start();
+                    }
                     epgListAdapter.setShiyiSelection(-1, false,timeFormat.format(date));
                     epgListAdapter.notifyDataSetChanged();
                     showProgressBars(false);
@@ -2337,8 +2554,10 @@ public class LivePlayActivity extends BaseActivity {
 //        LOG.i("echo-liveAutoRetry switch player and replay current stream");
         allowLiveSwitchPlayer = false;
         String retryUrl = isSHIYI && !TextUtils.isEmpty(playUrl) ? playUrl : currentLiveChannelItem.getUrl();
-        mVideoView.setUrl(retryUrl, liveChannelHeader());
-        mVideoView.start();
+        if (!playUrlHandlingNano(retryUrl, false, true)) {
+            mVideoView.setUrl(retryUrl, liveChannelHeader());
+            mVideoView.start();
+        }
         return true;
     }
 
@@ -2887,15 +3106,22 @@ public class LivePlayActivity extends BaseActivity {
                     Future<String> future = executor.submit(new Callable<String>() {
                         @Override
                         public String call() {
-                            Spider sp = ApiConfig.get().getLiveCSP(finalUrl);
-                            String json=sp.liveContent(finalUrl);
+                            String script = fetchLiveScriptText(finalUrl);
+                            String json;
+                            if (isNanoTVScript(script)) {
+                                json = loadNanoLive(finalUrl, script);
+                            } else {
+                                Spider sp = ApiConfig.get().getLiveCSP(finalUrl);
+                                json = sp.liveContent(finalUrl);
+                            }
 //                            LOG.i("echo--loadProxyLives-json--"+json);
                             return json;
                         }
                     });
                     String sortJson = null;
                     try {
-                        sortJson = future.get(ApiConfig.get().getLiveConnectTimeoutSeconds(), TimeUnit.SECONDS);
+                        // NANOJS 鍚姩瑕佹媺璁惧浼氳瘽锛岃繛鎺ヨ秴鏃惰缃紙榛樿 10s锛変笉澶燂紝鑷冲皯缁?90s
+                        sortJson = future.get(Math.max(90, ApiConfig.get().getLiveConnectTimeoutSeconds()), TimeUnit.SECONDS);
                     } catch (TimeoutException e) {
                         e.printStackTrace();
                         future.cancel(true);
@@ -2953,7 +3179,29 @@ public class LivePlayActivity extends BaseActivity {
 
                 @Override
                 public void onSuccess(Response<String> response) {
-                    JsonArray livesArray = TxtSubscribe.parseToJsonArray(response.body());
+                    String content = response.body();
+                    // NANOJS: 浠绘剰鍦板潃鍔犺浇鍒扮殑 nanoTV 鑴氭湰涔熶氦缁?JS 瀹夸富
+                    if (isNanoTVScript(content)) {
+                        final String script = content;
+                        // url 鍙傛暟鍦ㄦ湰鏂规硶涓細琚敼鍐欙紝涓嶈兘鐩存帴鎹曡幏锛涚敤鑴氭湰鍐呭鍝堝笇浣滃涓诲疄渚嬫爣璇?
+                        final String srcUrl = "nano-" + Integer.toHexString(script.hashCode());
+                        try {
+                            nanoResolveExecutor.execute(() -> {
+                                JsonArray nanoArray = new JsonArray();
+                                try {
+                                    String diyp = loadNanoLive(srcUrl, script);
+                                    if (diyp != null) nanoArray = JsonParser.parseString(diyp).getAsJsonArray();
+                                } catch (Throwable th) {
+                                    LOG.e("nano load failed: " + th.getMessage());
+                                }
+                                applyNanoLives(nanoArray);
+                            });
+                        } catch (Throwable th) {
+                            LOG.e("nano load submit failed: " + th.getMessage());
+                        }
+                        return;
+                    }
+                    JsonArray livesArray = TxtSubscribe.parseToJsonArray(content);
 
                     ApiConfig.get().loadLives(livesArray);
                     List<LiveChannelGroup> list = ApiConfig.get().getChannelGroupList();

@@ -1,0 +1,159 @@
+TVBox-X · WebLive（首页「直播」长按 → 网页直播自动全屏）验证记录
+================================================================
+日期: 2026-12-22 | 设备: f0e0b135 (Redmi 23049RAD8C, arm64, 1080x2400)
+源码: q215613905/TVBoxOS @ 89ec1b7504426b3ff5e9d0996c3bbf50c9d2eff0 + 7 文件改动
+APK : TVBoxOS\app\build\outputs\apk\java64\debug\TVBox_debug-java64.apk
+
+[1] 构建 (executed)
+    :app:compileJava32DebugJavaWithJavac / java64 -> BUILD SUCCESSFUL
+    产物: java32/debug/TVBox_debug-java32.apk (24.2MB)
+          java64/debug/TVBox_debug-java64.apk (25.6MB)
+    注: 全量 assembleDebug RC=1 仅因 :pyramid:generatePython32DebugPythonRequirements
+        (buildPython 路径 D:/Programs/.../python.exe 不存在)，pyramid 只被 python*
+        flavor 依赖，与 java64 产物无关 (apksigner verify 通过)。
+
+[2] APK 完整性 (executed)
+    zip: 1156 entries, 19 dex, arm64 .so 齐全
+    assets/wvt_template.js 存在
+    aapt manifest 含 com.github.tvbox.osc.ui.activity.WebLiveActivity
+    包名 com.github.tvbox.osc.jun / versionCode 1 / versionName 1.0.0
+    签名 SHA-256 8ccd591811c9faac6be29a5a4a84bb7b5844b6722e3f813521a4af1f50275c3b
+    = 旧装机 APK 签名完全一致 (同 debug keystore)
+    dex 取证 (dexdump classes9.dex):
+      OK WebLiveActivity (含 $1..$10 匿名类 + JsBridge)
+      OK schemeEnterFullscreen / notifyVideoPlaying / setVideoSize / onLongClick
+      常量 DEFAULT_URL="https://freetv.us.ci/" JS_BRIDGE_NAME="main"
+
+[3] 安装 (executed)
+    adb -s f0e0b135 install -r -> Success, RC=0
+    lastUpdateTime=2026-12-22 15:50:45
+    MD5 对比 built F6A9E6A49BCDF4FDDB3BC7639180E940
+            device F6A9E6A49BCDF4FDDB3BC7639180E940  -> MATCH (设备上就是本次构建)
+
+[4] 启动 (executed)
+    am start HomeActivity -> ResumedActivity=HomeActivity, 无 FATAL/ActivityNotFound
+
+[5] 长按入口 (executed)
+    uiautomator 定位「直播」bounds=[516,269][644,355] center=(580,312)
+    input swipe 580 312 580 312 1000 (长按 1s)
+    -> ResumedActivity = com.github.tvbox.osc.ui.activity.WebLiveActivity  ✅
+    logcat: ActivityStarter.execute: Processing intent .../WebLiveActivity
+    logcat: XWalkLib: Device ABI: arm64-v8a  (CrossWalk 引擎初始化)
+
+[6] XWalk 运行时 (executed)
+    首次进入弹出「下载XWalkView运行组件 Arch:arm64」进度框，59.62% -> 100% 下载完成
+    界面转为「正在加载直播页…」= XWalkInitDialog.onchange -> XWalkUtils.tryUseXWalk
+      -> createXWalkView -> loadUrl 链路触发
+
+[7] 页面加载 + JS 注入 (executed)
+    界面出现 freetv.us.ci 页面元素:
+      https://freetv.us.ci/live.m3u / tvbus.m3u / tvbox.json / yingshi.m3u / 输入关键词搜索…
+    屏幕方向 mCurrentOrientation=1 (横屏, hideSysBar 生效)
+    「正在加载直播页…」tip 消失 (uiautomator 复查: tip已隐藏=True)
+      -> onPageReady 执行 (读取 wvt_template.js + evaluateJavascript 注入成功)
+    手机直连对照: curl https://freetv.us.ci/ -> 200 0.86s (网络通)
+    截图 881KB/1086KB (页面有真实渲染内容)
+
+[8] video 自动全屏链路 (部分执行)
+    首页为频道列表页 (无 <video> 标签)，JS 找 video 需进入具体频道页才触发。
+    dex 已证: JsBridge.schemeEnterFullscreen -> setRequestedOrientation(6)
+              + hideSysBar + urlBar 隐藏; notifyVideoPlaying 回调均在。
+    未完成: 进频道页点击播放 -> logcat 抓 video size / 全屏证据
+    NOT RUN (设备 USB 断开) 下一步:
+      adb devices 重连后 -> 点频道 -> adb logcat -s WVT 取证
+
+[9] NANOJS: JS 直播源 (nanoTV apiVersion 3) 接入 (executed, 2026-12-22 17:26-17:45)
+    目标: TVBox-X 直接使用 mytvJS/server/ysp-20261201.js (央视频 YSP 直播源)
+    实现:
+      A app/src/main/java/com/github/tvbox/osc/js/NanoScriptHost.java (906 行)
+        - QuickJS 单线程宿主 + host 桥: now/log/randomHex/http/crypto(digest|seal|open|
+          rsaEncrypt|gzip|gunzip)/bytes.convert/storage/scheduler/media(v1 桩)
+        - storage 用 SharedPreferences("nano_js_storage")
+        - 移植自 mytv-android NanoScriptHost.kt (参考实现)
+      A app/src/main/assets/nano_host_glue.js (188 行) - 母本 GLUE 逐字移植
+      M LivePlayActivity.java (+238):
+        - loadProxyLives .js 分支: 抓脚本文本, 含 nanoTV-declaration/nanoService 则走
+          NanoScriptHost -> channels() -> diyp JSON -> TxtSubscribe/loadLives (原链路)
+        - playChannel: nano://<id> -> resolve() -> setUrl(真实地址, headers)
+        - 4 处直连点 (EPG 点击 x2 / 自动重试 / 解码切换) 统一走 playUrlHandlingNano
+        - onDestroy 停止宿主
+    构建: :app:assembleJava64Debug RC=0, TVBox_debug-java64.apk 27.0MB (17:26)
+    装机: adb install -r -> Success (设备 APK MD5 与构建产物一致)
+    测试环境: adb reverse tcp:8000 tcp:8000 -> PC python http.server 提供
+      直播配置 http://127.0.0.1:8000/live.json
+        {"lives":[{"name":"YSP","url":"http://127.0.0.1:8000/ysp-20261201.js","type":0}]}
+    结果 (logcat --pid=23454, Observed):
+      echo-load live config http://127.0.0.1:8000/live.json
+      echo-loadLiveApi / echo-liveurlhttp://127.0.0.1:8000/ysp-20261201.js
+      NanoJS: JS: JCE directory channels=68 deviceIDs=1      <- 68 个频道
+      NanoJS: JS: DEVICE control stage=cloud/get HTTP=200 business=695
+      NanoJS: JS: DEVICE session ready guidSource=persisted
+      NanoJS: JS: DEVICE live channel=cctv9 ... / BK resolve success: cctv9
+      nano play https://tlivecloud-playback-cdn.ysp.cctv.cn/...m3u8
+      -> EXO 播放源报错 -> echo-liveSwitchPlayer: 2 -> 1 -> 再次 resolve
+      nano play http://livews-tpgq.cctv.cn/live/...m3u8
+      -> IJK: FFP_MSG_PREPARED + MEDIA_INFO_VIDEO_RENDERING_START  (实际出画面)
+      截图: CCTV-9 记录频道正在播放 (screen_nano1.png)
+    结论: JS 脚本加载 / 设备会话 / 频道表 / 解析 / 播放全链路打通; Exo 对部分 ysp CDN
+          地址报源错误时自动切 IJK 后正常。
+    注意: 127.0.0.1:8000 依赖 adb reverse + PC 服务，仅测试用；实际使用把直播地址指向
+          可公网访问的 ysp js 地址即可。
+
+[10] NANOJS: 直接从 GitHub raw 加载 ysp 脚本 (executed, 17:55)
+    直播配置 live.json 的 lives[0].url =
+      https://github.com/mytv-android/mytvJS/raw/refs/heads/main/server/ysp-20261201.js
+    补齐: loadProxyLives 的 OkGo 分支检测 nanoTV 脚本 -> NanoScriptHost (此前只有
+          127.0.0.1 前缀的 .js 分支会走); 由于 url 参数在方法内被改写, 宿主实例标识改用
+          脚本内容哈希 ("nano-"+hash)。
+    前置: 清掉 files/<MD5(live.json url)> 直播配置缓存 (否则读旧配置)。
+    手机直连对照: curl -L GitHub raw -> 200, 154303 bytes, 1.78s
+    logcat (pid 8983, Observed):
+      echo-liveurlhttps://github.com/mytv-android/mytvJS/raw/refs/heads/main/server/ysp-20261201.js
+      NanoJS:live-b2549245 JS: JCE directory channels=68
+      NanoJS:live-b2549245 JS: DEVICE session ready guidSource=local
+      NanoJS:live-b2549245 JS: DEVICE live channel=cgtnfr
+      nano play http://liveali-tpgq.cctv.cn/live/...m3u8
+      echo-liveSwitchPlayer: 2 -> 1 -> 再次 resolve -> IJK setDataSource 同名地址
+    截图: CGTN 俄语频道正在播放 (screen_github.png)
+    重打包: assembleJava64Debug RC=0 -> install -r Success
+
+[11] NANOJS: 直播地址直接填 JS 脚本 (executed, 18:21)
+    改动: ApiConfig.parseLiveConfigContent 识别 nanoTV 脚本 -> 合成
+          {"lives":[{"name":"YSP","url":<该地址>,"type":0}]} 复用原加载链路。
+    验证: 直播地址 = https://github.com/mytv-android/mytvJS/raw/refs/heads/main/server/ysp-20261201.js
+      echo-load live config <github js 地址>
+      echo-live-nano-config-----------load:<github js 地址>
+      NanoJS:live-b2549245 JS: JCE directory channels=68
+      NanoJS:live-b2549245 JS: DEVICE live channel=cgtnes
+      nano play http://liveali-tpgq.cctv.cn/live/...m3u8 -> EXO/IJK 均起播
+    截图: CGTN Documentary 正在播放 (screen_direct.png)
+    结论: 以后「直播地址」可以直接填这个 js 地址，无需 JSON 包装。
+
+[14] 取消长按「直播」进网页直播 (executed)
+    原因: freetv.us.ci 主页无 <video>（订阅地址+频道磁贴+导航），网页直播只显示网页。
+    改动: UserFragment 移除 tvLive.setOnLongClickListener -> 长按等价普通点击（进原生直播）。
+          WebLiveActivity / wvt_template.js 保留在 APK 中（休眠，可随时恢复入口）。
+    验证: assembleJava64Debug RC=0 -> install Success -> 长按(580,312) 后前台为
+          LivePlayActivity（不再是 WebLiveActivity）。
+
+[12] 去区间片头 (executed, 18:4x)
+    原状: VodController 已有 片头/片尾 标记按钮 (st=片头结束秒, et=片尾前秒)，其中 et 会
+          自动跳下一集，st 只显示不生效。
+    改动: VodController.java
+      - 新增 skipStart 标志 (resetSpeed() 每个视频重置)
+      - setProgress(): st>0 且 位置<st*1000 时 mControlWrapper.seekTo(st*1000)，每视频仅一次
+    编译: assembleJava64Debug RC=0; 装机 Success; 启动 HomeActivity 正常
+    真机播放验证: NOT RUN (需点播一个视频并在片头后确认跳转)
+
+[13] 外部源/爬虫仓库支持评估 (Observed)
+    noimank/tvbox: 纯配置/源合集 (tvboxmuti.json 多仓、iptv 源链接)，非代码。
+      TVBox 直接支持: 配置地址填 https://gitlab.com/noimank/tvbox/-/raw/main/tvboxmuti.json
+      或 GitHub raw; iptv 直播地址填其列出的 m3u (iptv-sources / fanmingming / ssili126)。
+    CatVodTVSpider1: catvod 爬虫 jar 合集 (基于 CatVodTVSpider/TvJar/tvjar_test)。
+      TVBox 已有 jar/js/py 加载器 (JarLoader/JsLoader/pyLoader)，通过其配置接入:
+      https://raw.githubusercontent.com/zhixc/CatVodTVSpider/main/json/tvbox_config.json
+      无需改代码; 若个别 spider 用了新版 catvod API 再按报错补接口。
+
+[遗留]
+    背景功能 v2 (原版+自定义图片两档) 源码丢失未重放，装新 APK 后该功能回退，
+    5 处改动会话记录可重放 (待用户决定)。
